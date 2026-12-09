@@ -5495,7 +5495,23 @@ def _watcher_loop_impl(icon, status, audio_state, recording_state, runtime_state
             logging.info("Could not check for an orphaned recording from a previous session (OBS not reachable).")
 
     while not stop_event.is_set():
-        processes = get_running_processes()
+        try:
+            processes = get_running_processes()
+        except Exception as exc:
+            # Confirmed live (a real crash): psutil.process_iter() itself -- not just a single
+            # process inside it, which get_running_processes already guards per-process -- can
+            # raise straight out of a transient OS-level hiccup while enumerating the FULL
+            # process list (WinError 8, "Not enough memory resources are available to process
+            # this command"). Left uncaught here, that took the entire watcher thread, and with
+            # it the whole app (see watcher_loop's own except block, which stops the tray icon
+            # on any unhandled exception), down for as long as nobody noticed and manually
+            # relaunched it. Nothing below this point in the loop has set up any state yet this
+            # iteration, so skipping straight to the next poll is safe -- the active recording's
+            # own "has the game exited" check (is_process_running) calls psutil independently
+            # and isn't affected either way.
+            logging.warning("Could not enumerate running processes this poll (will retry next cycle): %s", exc)
+            stop_event.wait(poll_interval)
+            continue
 
         # pystray only rebuilds the native tray menu right after a menu item is clicked, not
         # every time it's opened (see pystray.Icon.update_menu's docstring) -- so the tray's
@@ -5614,7 +5630,14 @@ def _watcher_loop_impl(icon, status, audio_state, recording_state, runtime_state
                     )
                     kill_process_by_name(obs_config["process_name"])
                     launch_obs(obs_config)
-                    processes = get_running_processes()
+                    try:
+                        processes = get_running_processes()
+                    except Exception as exc:
+                        # Same transient enumeration hiccup guarded at the top of this loop --
+                        # falling back to the slightly-stale `processes` from moments ago in
+                        # this same iteration is harmless and avoids crashing the whole app over
+                        # a one-off OS error (see that guard's own comment for the real incident).
+                        logging.warning("Could not re-enumerate running processes after restarting OBS: %s", exc)
                     set_status(icon, status, "Watching")
 
             name, exe, pid, display_override, window_entry = find_target_process(
@@ -5722,6 +5745,36 @@ def _watcher_loop_impl(icon, status, audio_state, recording_state, runtime_state
                     icon.title = "OBS Auto Recorder - Error, OBS unreachable"
                     icon.icon = build_tray_image(ERROR_COLOR)
                     notify(icon, notifications_config, "OBS error", "Could not get OBS ready to record.")
+                    # obs_client being truthy here means ensure_obs_ready itself succeeded (OBS
+                    # accepted the connection and answered every setup request fine) but
+                    # start_recording specifically failed -- confirmed live that OBS can get
+                    # stuck returning a real error (e.g. code 500) from every StartRecord
+                    # attempt, seemingly from a previous recording's output never cleanly
+                    # finishing, with no sign of it ever clearing on its own: retrying the
+                    # identical call here every obs.recovery.cooldown_seconds against the same
+                    # still-broken OBS process failed for over 20 real minutes straight. Escalating
+                    # straight to the same kill+relaunch this file already uses for an
+                    # unresponsive websocket (see ensure_obs_ready) clears it -- confirmed live --
+                    # and the existing cooldown check at the top of this loop (keyed off the
+                    # last_start_failure timestamp just above) already rate-limits how often this
+                    # fires, so no extra guard is needed here.
+                    if obs_client:
+                        logging.warning(
+                            "OBS accepted the connection but refused to start recording; restarting OBS."
+                        )
+                        try:
+                            obs_client.disconnect()
+                        except Exception:
+                            pass
+                        if obs_event_client:
+                            try:
+                                obs_event_client.disconnect()
+                            except Exception:
+                                pass
+                        obs_client = None
+                        obs_event_client = None
+                        runtime_state["obs_client"] = None
+                        kill_process_by_name(obs_config["process_name"])
             elif status["text"].startswith("Error"):
                 set_status(icon, status, "Watching")
         else:
@@ -5827,7 +5880,12 @@ def _watcher_loop_impl(icon, status, audio_state, recording_state, runtime_state
                                 stop_recording(obs_client, icon, active_display_name, recording_state, config)
                             kill_process_by_name(obs_config["process_name"])
                             launch_obs(obs_config)
-                            processes = get_running_processes()
+                            try:
+                                processes = get_running_processes()
+                            except Exception as exc:
+                                # Same transient enumeration hiccup guarded at the top of this
+                                # loop -- see that guard's own comment for the real incident.
+                                logging.warning("Could not re-enumerate running processes after restarting OBS: %s", exc)
                             obs_client = None
                             active_name, active_pid, active_display_name = None, None, None
                             platform_common.stop_process_audio_tap(game_audio_tap)
