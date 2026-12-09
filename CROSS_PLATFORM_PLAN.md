@@ -547,11 +547,11 @@ Now:
 
 Test each on a real Windows machine, ideally with a second standard (non-admin) account:
 
-1. **Upgrade an existing install** that has the old grant (install a pre-change build first, or grant it by hand: `icacls "C:\Program Files\OBSAutoRecorder" /grant *S-1-5-32-545:(OI)(CI)M /T`). Run the new installer → Update. Then:
+1. ~~**Upgrade an existing install** that has the old grant (install a pre-change build first, or grant it by hand: `icacls "C:\Program Files\OBSAutoRecorder" /grant *S-1-5-32-545:(OI)(CI)M /T`). Run the new installer → Update. Then:~~ **Done (Windows 10, 2026-12-09):** upgraded a real install that had `BUILTIN\Users:(OI)(CI)(M)`; afterwards the folder and `OBSAutoRecorder.exe` show only inherited `Users:(RX)`, and a non-elevated write into the folder fails with access denied. (Tested from the installing admin account's non-elevated session, not a second standard account.)
    - `icacls "C:\Program Files\OBSAutoRecorder"` and one file inside must show **no** `BUILTIN\Users:(…)(M)` entry; inherited `(RX)` is expected.
    - As a standard user, writing a file into the folder must fail with access denied.
 2. **Settings migrate and save:**
-   - The first run after the update copies the old `C:\Program Files\OBSAutoRecorder\config.json` to `%APPDATA%\OBSAutoRecorder\config.json` (look for "Copied settings from …" in the log). Existing settings must be intact.
+   - ~~The first run after the update copies the old `C:\Program Files\OBSAutoRecorder\config.json` to `%APPDATA%\OBSAutoRecorder\config.json` (look for "Copied settings from …" in the log). Existing settings must be intact.~~ **Done (2026-12-09):** copied, byte-for-byte the same settings as before the update, Program Files copy untouched, `%APPDATA%` copy owner-only. The "Copied settings" line never reached the log (it ran before `main()` set up logging); fixed so `main()` logs it afterwards.
    - Change a setting in Settings → Save → restart: it persists, and `config.json` in Program Files is unchanged.
    - Log, `.obs_state_cache.json` and `.active_recording_session.json` are written in `%APPDATA%\OBSAutoRecorder`.
    - Tray → Open Log File opens that log.
@@ -559,7 +559,7 @@ Test each on a real Windows machine, ideally with a second standard (non-admin) 
    - The installer writes `config.json` both to the install folder (the read-only seed for other accounts) and to the installing user's `%APPDATA%\OBSAutoRecorder`.
    - The generated WebSocket password matches OBS's (`%APPDATA%\obs-studio\plugin_config\obs-websocket\config.json`), and recording works on first launch.
    - **Edge case to check:** if the installer was elevated with a *different* admin account's credentials, `%APPDATA%` resolves to that account. Confirm the logged-in user's app still gets settings, seeded from the install folder on first run. If not, fix the seeding rather than re-granting folder write access.
-4. **"Launch now" is not elevated:**
+4. ~~**"Launch now" is not elevated:**~~ **Done (2026-12-09):** after Update → Launch now, the app's token is not elevated (checked with `GetTokenInformation(TokenElevation)`), launched from `C:\Program Files\OBSAutoRecorder`, a path with a space.
    - After Finish, Task Manager → Details → add the "Elevated" column: OBSAutoRecorder.exe must show **No**.
    - Also check `explorer.exe` with a path containing spaces launches it at all.
 5. **Uninstall** with "keep settings" unchecked removes `%APPDATA%\OBSAutoRecorder` (if empty afterwards) as well as the install folder.
@@ -567,6 +567,7 @@ Test each on a real Windows machine, ideally with a second standard (non-admin) 
    - Custom keybinds in all three `obs.custom_keybind_hotkey_mode`s still fire (Add Marker during a recording → marker saved).
    - The clip editor's space bar still toggles play/pause.
    - The log contains nothing per keypress.
+   - **Partly done (2026-12-09):** no per-keypress log line exists in the code; the clip editor (with the merged security changes) survived 6 automated open/load/close cycles with its space bar hook installed each time. Keybinds firing and space bar toggling still need a manual check.
 7. If any of this needs a code change, keep rule 11.1.3. Don't bring back write access to Program Files.
 
 ### 11.3 Linux agent: work items

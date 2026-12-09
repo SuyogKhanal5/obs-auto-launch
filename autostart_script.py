@@ -54,16 +54,29 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 
 def seed_config_from_install_dir():
     """First run with a separate data folder: start from the config the installer wrote beside
-    the app (or an older version's), which is read-only for this user."""
+    the app (or an older version's), which is read-only for this user. Returns the seed path if it
+    copied one, else None.
+
+    Doesn't log itself: at startup this runs (via load_config) before main() has configured
+    logging, so a message here never reached the log file -- confirmed on a real upgrade install.
+    main() logs it once the log file is set up; see _config_seeded_from."""
     seed = os.path.join(SCRIPT_DIR, "config.json")
     if DATA_DIR != SCRIPT_DIR and not os.path.isfile(CONFIG_PATH) and os.path.isfile(seed):
         with open(seed, "r", encoding="utf-8") as f:
             platform_common.write_private_text(CONFIG_PATH, f.read())
-        logging.info("Copied settings from %s to %s.", seed, CONFIG_PATH)
+        return seed
+    return None
+
+
+# Set by load_config() when it seeded the per-user config; main() logs it after logging is set up.
+_config_seeded_from = None
 
 
 def load_config():
-    seed_config_from_install_dir()
+    global _config_seeded_from
+    seeded_from = seed_config_from_install_dir()
+    if seeded_from:
+        _config_seeded_from = seeded_from
     if os.name == "posix":
         # Holds the OBS WebSocket password; earlier versions wrote it readable by every account.
         try:
@@ -11772,6 +11785,8 @@ def main():
     # and its client logs the WebSocket password in plain text at INFO on every connection.
     logging.getLogger("obsws_python.reqs").setLevel(logging.CRITICAL)
     logging.getLogger("obsws_python.baseclient").setLevel(logging.WARNING)
+    if _config_seeded_from:
+        logging.info("Copied settings from %s to %s.", _config_seeded_from, CONFIG_PATH)
     if log_path:
         enable_native_crash_log(native_crash_log_path(log_path))
     cleanup_orphaned_pyinstaller_temp_dirs()

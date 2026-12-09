@@ -76,13 +76,26 @@ class SeedConfigTests(unittest.TestCase):
             target = os.path.join(data, "config.json")
             with patch.object(a, "SCRIPT_DIR", install), patch.object(a, "DATA_DIR", data), \
                     patch.object(a, "CONFIG_PATH", target):
-                a.seed_config_from_install_dir()
+                self.assertEqual(a.seed_config_from_install_dir(), os.path.join(install, "config.json"))
                 self.assertEqual(json.load(open(target)), {"seed": True})
                 # An existing per-user config is never overwritten by the seed.
                 with open(target, "w") as f:
                     json.dump({"mine": True}, f)
-                a.seed_config_from_install_dir()
+                self.assertIsNone(a.seed_config_from_install_dir())
                 self.assertEqual(json.load(open(target)), {"mine": True})
+
+    def test_load_config_remembers_the_seed_for_main_to_log(self):
+        # main() configures logging only after load_config() runs, so the "Copied settings" line
+        # has to be remembered and logged later, or it never reaches the log file.
+        import autostart_script as a
+        with tempfile.TemporaryDirectory() as install, tempfile.TemporaryDirectory() as data:
+            with open(os.path.join(install, "config.json"), "w") as f:
+                json.dump({}, f)
+            target = os.path.join(data, "config.json")
+            with patch.object(a, "SCRIPT_DIR", install), patch.object(a, "DATA_DIR", data), \
+                    patch.object(a, "CONFIG_PATH", target), patch.object(a, "_config_seeded_from", None):
+                a.load_config()
+                self.assertEqual(a._config_seeded_from, os.path.join(install, "config.json"))
 
 
 class RemoveUserWriteAccessTests(unittest.TestCase):
