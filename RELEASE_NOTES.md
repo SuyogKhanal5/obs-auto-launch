@@ -1,26 +1,27 @@
-### Cross-platform support
-- OBS Auto Recorder now runs on macOS and Linux, not just Windows -- the tray icon, global hotkeys, the clip editor, autostart, and OBS/ffmpeg/VLC discovery all go through a shared platform abstraction layer instead of Windows-only code paths. Windows keeps its existing zip + installer exe; macOS ships as a native-arch .app/.dmg (Apple Silicon and Intel); Linux ships as a tar.gz, an AppImage, and an installer binary.
+## Clip editor crash fix, and a safer Windows install
 
-### Mic Boost
-- Replaced the old noise gate with real voice isolation (RNNoise or Speex, your choice) -- an adaptive suppressor instead of a simple hard on/off threshold.
-- Added an optional 3-band EQ (low/mid/high) to shape the boosted mic's tone.
-- Added "Auto-Detect..." for the boost amount, and a live post-boost level preview in the Audio Mixer Levels overlay.
-- Fixed several lifecycle bugs: mic boost now reliably (re)applies whenever OBS becomes reachable rather than only at recording start, and Auto-Detect no longer fails right after OBS first launches.
+The headline fix: closing the clip editor could make OBS Auto Recorder quietly disappear a second or two later, with nothing in the log, so it stopped recording your games until you noticed and relaunched it. That's fixed. This release also locks down the Windows install folder, which moves where Windows keeps your settings and log.
 
-### Custom Keybinds
-- Added Raw Input as the new default hotkey delivery mechanism -- catches your keybinds over fullscreen-exclusive games with none of the input-lag risk a global low-level hook carries. RegisterHotKey and the low-level hook are both still available as alternatives in Settings.
+### Fixed
+- **The app no longer dies after you close the clip editor.** Closing the editor didn't fully shut down its video player, which left a background part of VLC running and reporting into code that had already been cleaned up. Fixed at the root, and reproduced and verified against real VLC. The editor also no longer leaks a few background threads every time you open a video.
+- **The app no longer stops watching for games after a Windows hiccup.** A rare "Not enough memory resources" error while listing running programs used to stop game detection for good. Now it just tries again on the next check.
+- **OBS refusing to start recording now recovers on its own.** OBS can get stuck rejecting every "start recording" request. When that happens the app now restarts OBS, as it already did when OBS stopped responding.
+- **Precise trims far into a long recording keep all their audio tracks.** Cutting a clip deep into a long session with Track Routing, mono or sync fixes turned on could drop audio tracks or fail the export. Those trims are now also much faster (a cut an hour in went from ~100s to ~8s).
+- **Clicking a Start/End marker on the clip editor's timeline no longer moves it.** A tiny hand movement during the click used to fling the marker across a zoomed-out timeline.
+- **The clip editor no longer hangs if you press Play while a video is still loading.**
 
-### Clip Editor
-- Added a waveform view, then substantially reworked it: it renders once per file/track and all zoom/pan is an instant client-side crop, with a real higher-resolution re-render only firing once you settle on a deep zoom. The crop itself now preserves genuine peak-to-peak envelope data instead of a plain image resize, which was quietly capable of misrepresenting real peaks once zoomed out on a longer recording.
-- The rendered waveform is now cached in memory per file/track, so reopening a clip you were just editing is instant instead of re-decoding the whole file again.
-- Fixed the waveform silently panning back out during playback if you'd deliberately zoomed into a specific region.
-- Added Next/Previous buttons next to Recent recordings to step through that list one file at a time.
-- The "Open a recording" dialog now defaults to your actual OBS recordings folder instead of wherever the file picker last happened to land.
-- Size-limited exports now default their target to 20MB -- the checkbox itself still starts unchecked, since limiting size silently drops every audio track but the first.
-- Added per-destination gain in Track Routing (boost or attenuate one source into one output track), with configurable Settings defaults.
-- Cancel now actually stops an in-progress export instead of leaving it running in the background.
+### New
+- **"Markers only" filter in the clip editor:** narrows Recent Recordings to sessions with at least one saved marker.
 
-### Fixes
-- Fixed a Settings crash, a silent config-write failure on Program Files installs, a custom-keybind restart race, and mic gain being silently canceled out by ffmpeg's own auto-normalize during multi-track mixing.
+### Windows: where your settings and log live now
+For installs in `C:\Program Files`, settings, the log and other runtime files now live in **`%APPDATA%\OBSAutoRecorder`**. Earlier versions let every account on the PC change files in the install folder, so any local user could swap out the app or point it at a different program. The install folder is now admin-only again, and **Launch now** at the end of the installer no longer starts the app with admin rights.
 
-Covered by an automated test suite (752 tests) plus targeted live smoke tests against real recordings for the clip editor changes above; not yet run through a full manual end-to-end session on every platform.
+When you update, your existing settings are copied over automatically the first time the app starts. Nothing to do. **Tray → Open Log File** opens the new log location. Portable copies outside Program Files keep their files next to the app, as before.
+
+If the app ever does crash, it now also writes a crash report, `autostart_script_crash.log`, next to its log.
+
+### Also in this release
+- Security hardening on every OS: keyboard hooks never log keystrokes, and the config file (which holds your OBS WebSocket password) is readable only by your account.
+- macOS: one-line install script and checksum-verified downloads. macOS builds in this release are ad hoc signed, so you may need to re-grant permissions after updating.
+
+Covered by the full automated test suite (1,060+ tests). The clip editor fix was reproduced and verified against real VLC: the old shutdown crashed 3 out of 3 times, the new one survived repeated open/load/close cycles on a real 870 MB multi-track recording. The Windows upgrade was verified on a real install that had the old folder permissions: write access removed, settings carried over intact, and "Launch now" not elevated.
