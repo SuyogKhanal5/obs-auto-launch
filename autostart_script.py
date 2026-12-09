@@ -10155,7 +10155,18 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
             pass
         return None
 
-    drag_state = {"target": None}
+    # A press+move sequence on a Start/End handle only actually starts moving it once the
+    # cursor has travelled at least this many pixels from where it was pressed -- confirmed
+    # live that without this, an ordinary click (a real hand is never perfectly still between
+    # press and release) silently relocated the handle, since every single pixel of incidental
+    # motion was treated as a deliberate drag. At a zoomed-out view of a long recording, even a
+    # couple of those pixels covers many real seconds, so what looked like "clicking the marker
+    # deleted it" was actually that same click's own small jitter flinging it somewhere else on
+    # the timeline. Deliberately scoped to the Start/End handles only -- plain-click-to-seek
+    # has no equivalent complaint and intentionally reacts to the very first pixel of motion.
+    TIMELINE_DRAG_THRESHOLD_PIXELS = 4
+
+    drag_state = {"target": None, "press_x": 0, "dragging": False}
 
     def on_timeline_press(x):
         drag_state["target"] = None
@@ -10164,6 +10175,8 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         edge = find_edge_near_x(x)
         if edge:
             drag_state["target"] = edge
+            drag_state["press_x"] = x
+            drag_state["dragging"] = False
             return
         marker_seconds = find_marker_near_x(x)
         if marker_seconds is not None:
@@ -10187,6 +10200,10 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
             return
         if target not in ("start", "end"):
             return
+        if not drag_state["dragging"]:
+            if abs(x - drag_state["press_x"]) < TIMELINE_DRAG_THRESHOLD_PIXELS:
+                return
+            drag_state["dragging"] = True
         duration = state["duration"] or 0.0
         seconds = canvas_x_to_seconds(x)
         if target == "start":
