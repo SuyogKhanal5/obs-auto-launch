@@ -10397,7 +10397,7 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         # Priority: wherever the last timeline click left a temporary marker: else Start (the
         # green marker, which is 0:00 by default on a freshly opened file, satisfying "go to the
         # beginning of the clip" as the natural last resort without needing a separate check).
-        if not state["path"]:
+        if not state["path"] or state["media_loading"]:
             return
         if temp_timestamp_state["seconds"] is not None:
             target = temp_timestamp_state["seconds"]
@@ -10780,7 +10780,7 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
 
     state = {
         "path": None, "duration": 0.0, "tracks_loaded": False, "file_handle": None,
-        "markers": [], "markers_loaded": False,
+        "markers": [], "markers_loaded": False, "media_loading": False,
     }
 
     def browse_for_file():
@@ -10814,6 +10814,14 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         state["tracks_loaded"] = False
         state["markers"] = []
         state["markers_loaded"] = False
+        # Blocks every OTHER path that touches `player` directly (poll()'s 200ms tick, the
+        # space bar/transport buttons, timeline clicks) for as long as open_media_worker's
+        # background thread is itself calling stop()/set_media()/play() on it below. Confirmed
+        # live: without this, pressing Play/Pause (or just poll() ticking) while a new file was
+        # still loading raced those same libVLC calls across two threads at once and hung the
+        # whole app hard enough for Windows to kill it as unresponsive -- not a crash with a
+        # traceback, since libVLC deadlocked internally rather than raising.
+        state["media_loading"] = True
         temp_timestamp_state["seconds"] = None
         view_state["initialized"] = False
         audio_track_ids.clear()
@@ -10854,6 +10862,10 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
             def finish():
                 if state.get("load_generation") != this_load_generation or not root.winfo_exists():
                     return
+                # From here on every further touch of `player` (pause_once_playing below,
+                # poll(), the transport controls) is back on the Tk thread via root.after, so
+                # it's safe to let them run again.
+                state["media_loading"] = False
                 reclaim_focus_after_play()
                 acquire_file_lock(path)
 
@@ -10883,7 +10895,7 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         threading.Thread(target=probe_track_count_for_routing, args=(path,), daemon=True).start()
 
     def toggle_play_pause():
-        if not state["path"]:
+        if not state["path"] or state["media_loading"]:
             return
         if player.is_playing():
             player.pause()
@@ -10988,7 +11000,7 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         root.after(150, reclaim_focus_now)
 
     def seek_relative(seconds):
-        if not state["path"]:
+        if not state["path"] or state["media_loading"]:
             return
         new_time = player.get_time() + seconds * 1000
         length = player.get_length()
@@ -11366,7 +11378,10 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
     def poll():
         if not root.winfo_exists():
             return
-        if state["path"]:
+        # While a new file is loading, open_media_worker's background thread owns `player` --
+        # see load_file's own comment on state["media_loading"] for why touching it from here too
+        # at the same time hung the whole app.
+        if state["path"] and not state["media_loading"]:
             length = player.get_length()
             if length > 0:
                 state["duration"] = length / 1000
