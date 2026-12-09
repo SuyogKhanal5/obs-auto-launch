@@ -9208,6 +9208,15 @@ def list_recent_recordings(folder, limit=CLIP_EDITOR_MAX_RECENT_RECORDINGS):
     return [path for path, _mtime in found[:limit]]
 
 
+def filter_recordings_with_markers(paths, markers_folder=None):
+    """Narrows `paths` down to just the ones with at least one saved marker -- backs the clip
+    editor's "Markers only" Recent Recordings filter. Only checks the sidecar marker file (the
+    authoritative, current marker store -- see read_recording_markers/refresh_markers), not a
+    legacy recording's embedded Hybrid MP4 chapters, since checking those would mean opening
+    every single file in turn with VLC rather than one cheap file read each."""
+    return [p for p in paths if read_recording_markers(p, markers_folder)]
+
+
 def validate_trim_range(start_seconds, end_seconds, duration_seconds=None):
     """Returns None if [start_seconds, end_seconds) is a sane trim range, otherwise an error
     message fit to show directly in the editor's status label. duration_seconds is optional
@@ -9491,7 +9500,8 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         open_row, text="📂", font=("Segoe UI", 11), command=lambda: browse_for_file(),
     ).pack(side="left")
 
-    recent_recordings = list_recent_recordings(resolve_recent_recordings_folder(config.get("obs", {})))
+    all_recent_recordings = list_recent_recordings(resolve_recent_recordings_folder(config.get("obs", {})))
+    recent_recordings = list(all_recent_recordings)
     recent_var = tk.StringVar()
     if recent_recordings:
         recent_combo = ttk.Combobox(
@@ -9534,6 +9544,36 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         dark_button(
             open_row, text="⏭", font=("Segoe UI", 11), command=lambda: step_recent_recording(1),
         ).pack(side="left", padx=(4, 0))
+
+        # --- "Markers only" filter: narrows the Recent Recordings dropdown (and the ⏮/⏭ step
+        # buttons, since both read from this same recent_recordings list) down to recordings
+        # that have at least one saved marker -- useful for jumping straight to a session you
+        # actually flagged something in, out of a long recent-recordings history. See
+        # filter_recordings_with_markers for why this only checks the sidecar marker file.
+        markers_only_var = tk.BooleanVar(value=False)
+
+        def apply_markers_only_filter():
+            if markers_only_var.get():
+                filtered = filter_recordings_with_markers(
+                    all_recent_recordings, clip_editor_config.get("markers_folder"),
+                )
+            else:
+                filtered = list(all_recent_recordings)
+            recent_recordings[:] = filtered
+            recent_combo["values"] = [os.path.basename(p) for p in recent_recordings]
+            if state["path"] in recent_recordings:
+                recent_combo.current(recent_recordings.index(state["path"]))
+            else:
+                recent_var.set("")
+            if markers_only_var.get() and not filtered:
+                status_label.config(fg=SEEKER_COLOR, text="No recent recordings have markers.")
+
+        tk.Checkbutton(
+            open_row, text="Markers only", variable=markers_only_var,
+            command=apply_markers_only_filter,
+            bg=EDITOR_BG, fg=EDITOR_FG, activebackground=EDITOR_BG, activeforeground=EDITOR_FG,
+            selectcolor=ENTRY_BG,
+        ).pack(side="left", padx=(10, 0))
 
     def open_export_folder():
         folder = clip_editor_config.get("output_folder") or os.path.dirname(state["path"] or "") or None

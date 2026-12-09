@@ -1394,6 +1394,45 @@ class ListRecentRecordingsTests(unittest.TestCase):
             self.assertEqual(len(a.list_recent_recordings(tmp, limit=3)), 3)
 
 
+class FilterRecordingsWithMarkersTests(unittest.TestCase):
+    def test_keeps_only_recordings_with_a_sidecar_marker_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marked = os.path.join(tmp, "marked.mp4")
+            unmarked = os.path.join(tmp, "unmarked.mp4")
+            open(marked, "w").close()
+            open(unmarked, "w").close()
+            a.write_recording_markers(marked, [1.5, 12.0])
+            self.assertEqual(a.filter_recordings_with_markers([marked, unmarked]), [marked])
+
+    def test_empty_markers_list_is_not_treated_as_having_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip.mp4")
+            open(path, "w").close()
+            # write_recording_markers itself is a no-op for an empty list (no sidecar is ever
+            # created for a recording nobody marked up), but this also guards the filter against
+            # a stray `{"markers": []}` sidecar some other path left behind.
+            sidecar = a.marker_sidecar_path(path)
+            with open(sidecar, "w", encoding="utf-8") as f:
+                f.write('{"markers": []}')
+            self.assertEqual(a.filter_recordings_with_markers([path]), [])
+
+    def test_no_recordings_have_markers_returns_empty_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip.mp4")
+            open(path, "w").close()
+            self.assertEqual(a.filter_recordings_with_markers([path]), [])
+
+    def test_checks_markers_folder_when_given(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            markers_dir = os.path.join(tmp, "markers")
+            os.makedirs(markers_dir)
+            path = os.path.join(tmp, "clip.mp4")
+            open(path, "w").close()
+            a.write_recording_markers(path, [5.0], markers_folder=markers_dir)
+            self.assertEqual(a.filter_recordings_with_markers([path]), [])
+            self.assertEqual(a.filter_recordings_with_markers([path], markers_dir), [path])
+
+
 class ResolveRecentRecordingsFolderTests(unittest.TestCase):
     def setUp(self):
         import tempfile
