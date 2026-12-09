@@ -3967,6 +3967,53 @@ def create_vlc_instance_with_logging(vlc_module, args=None):
     return instance
 
 
+class ReleasedVlcObject:
+    """Stands in for a VLC player/instance once release_vlc_player() has freed the native object
+    behind it. python-vlc wrappers keep their raw pointer after release, so any late call through
+    one (a stray root.after tick, a worker thread finishing late) would be a native use-after-free
+    that kills the whole process with no traceback -- this turns that into an ordinary Python
+    exception instead."""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, attr):
+        raise RuntimeError(f"VLC {self._name} was already released (tried to use .{attr})")
+
+
+def release_vlc_player(instance, player):
+    """Fully tears down one create_vlc_instance_with_logging() instance and its media player.
+
+    The order matters. Confirmed live (the clip editor's silent close-crashes, reproduced
+    standalone): stop() + instance.release() alone is NOT a release -- a media player holds its own
+    reference on its instance, so that left the native instance alive, with its log callback still
+    registered, while the Python wrapper holding that callback was garbage-collected moments later.
+    The leaked player's own threads (its audio output in particular) then logged through freed
+    memory and took the whole app down. So: detach the log callback first (libvlc_log_unset waits
+    for any in-flight callback to finish), then stop and release the player, then the instance.
+
+    Each step is attempted even if an earlier one raises, and failures are logged, never raised --
+    this runs on window-close paths that must always finish."""
+    steps = (
+        ("detach log callback", instance.log_unset),
+        ("stop player", player.stop),
+        ("release player", player.release),
+        ("release instance", instance.release),
+    )
+    for label, step in steps:
+        try:
+            step()
+        except Exception:
+            logging.exception("VLC teardown: could not %s.", label)
+
+
+# MEDIA_RELEASE_NOTE: every instance.media_new() result must be media.release()d once handed to
+# player.set_media() (which takes its own reference). A libvlc media object also holds a reference
+# on its INSTANCE, so an unreleased one keeps the whole instance -- and its threads -- alive even
+# after release_vlc_player(). Confirmed live with a thread-count stress test of the clip editor:
+# every open/play/close cycle leaked ~3 OS threads until these releases were added.
+
+
 def transcode_recording(input_path, transcode_config, icon=None, notifications_config=None):
     configured_ffmpeg_path = transcode_config.get("ffmpeg_path", "ffmpeg")
     args = transcode_config.get("args", ["-map", "0", "-c:v", "libx264", "-crf", "23", "-c:a", "aac"])
@@ -9440,13 +9487,36 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
             logging.warning("Clip editor: could not lock %s against deletion while open: %s", os.path.basename(path), exc)
 
     def cleanup():
+        nonlocal player, instance
         space_bar_stop_event.set()
         release_file_lock()
-        try:
-            player.stop()
-            instance.release()
-        except Exception:
-            pass
+        if isinstance(player, ReleasedVlcObject):
+            return  # already torn down (e.g. force_close racing a normal close)
+        real_instance, real_player = instance, player
+        # Every closure in this editor shares these two cells, so from here on any late touch of
+        # `player`/`instance` (a pending root.after tick, open_media_worker resuming) raises a
+        # plain Python error instead of calling into a released native object -- see
+        # ReleasedVlcObject.
+        instance = ReleasedVlcObject("instance")
+        player = ReleasedVlcObject("player")
+
+        loading_workers = [t for t in state.get("media_workers", []) if t.is_alive()]
+        if loading_workers:
+            # An open_media_worker is mid stop()/set_media()/play() on the real player on its own
+            # thread -- tearing it down concurrently from here is the same cross-thread libVLC race
+            # state["media_loading"] exists to prevent. Wait for it off the Tk thread instead (that
+            # load can block for seconds), then release. real_instance stays referenced by this
+            # closure until then, which is what keeps its log callback alive in the meantime.
+            logging.info("Clip editor: a video is still loading; releasing VLC once it finishes.")
+
+            def release_after_load():
+                for worker in loading_workers:
+                    worker.join()
+                release_vlc_player(real_instance, real_player)
+
+            threading.Thread(target=release_after_load, daemon=True).start()
+        else:
+            release_vlc_player(real_instance, real_player)
 
     def close_editor():
         # Stop playback (and release the VLC instance) BEFORE the window's video-output HWND
@@ -10889,15 +10959,22 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
         this_load_generation = state["load_generation"]
 
         def open_media_worker():
-            player.stop()
-            media = instance.media_new(path)
-            if getattr(player, "oar_audio_only", False):
-                media.add_option(":no-video")  # see platform_macos.embed_video_player
-            for option in media_options:
-                media.add_option(option)
-            player.set_media(media)
-            player.audio_set_volume(volume)
-            player.play()
+            try:
+                player.stop()
+                media = instance.media_new(path)
+                if getattr(player, "oar_audio_only", False):
+                    media.add_option(":no-video")  # see platform_macos.embed_video_player
+                for option in media_options:
+                    media.add_option(option)
+                player.set_media(media)
+                media.release()  # see MEDIA_RELEASE_NOTE
+                player.audio_set_volume(volume)
+                player.play()
+            except RuntimeError:
+                # The editor closed mid-load: cleanup() swapped `player`/`instance` for
+                # ReleasedVlcObject and is waiting on this thread before it releases the real ones.
+                logging.info("Clip editor: closed while %s was loading; load abandoned.", os.path.basename(path))
+                return
 
             def finish():
                 if state.get("load_generation") != this_load_generation or not root.winfo_exists():
@@ -10931,7 +11008,11 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
             except tk.TclError:
                 pass
 
-        threading.Thread(target=open_media_worker, daemon=True).start()
+        media_worker = threading.Thread(target=open_media_worker, daemon=True)
+        # A list, not just the latest: picking another file while one is still loading can leave
+        # two workers in flight, and cleanup() has to wait out every one of them.
+        state["media_workers"] = [t for t in state.get("media_workers", []) if t.is_alive()] + [media_worker]
+        media_worker.start()
         threading.Thread(target=probe_track_count_for_routing, args=(path,), daemon=True).start()
 
     def toggle_play_pause():
@@ -11383,6 +11464,7 @@ def _run_clip_editor(master_root, config, recording_state, on_close, icon, edito
                     for option in CLIP_EDITOR_PREVIEW_QUALITY_MEDIA_OPTIONS.get(preview_quality_var.get(), []):
                         media.add_option(option)
                     player.set_media(media)
+                    media.release()  # see MEDIA_RELEASE_NOTE
                     player.audio_set_volume(volume_var.get())
                     player.play()
                     reclaim_focus_after_play()
@@ -11600,10 +11682,48 @@ def show_macos_tray_menu(overlay_root, menu, icon):
     popup.after(TRAY_MENU_WATCH_INTERVAL_MS, watch)
 
 
+_native_crash_log_file = None
+
+
+def native_crash_log_path(log_path):
+    """autostart_script.log -> autostart_script_crash.log, alongside it."""
+    base, ext = os.path.splitext(log_path)
+    return f"{base}_crash{ext or '.log'}"
+
+
+def enable_native_crash_log(crash_log_path):
+    """Points faulthandler at a file so a native crash (an access violation inside libVLC or
+    Tcl/Tk, a Python fatal error) leaves every thread's Python stack behind. Confirmed live that
+    without this the packaged --noconsole build dies leaving nothing at all -- no traceback, no
+    log line, not even a Windows Error Reporting entry -- since faulthandler's default target,
+    stderr, doesn't exist there. Each session appends a dated header first, since faulthandler's
+    own output carries no timestamp. A dump that the app clearly kept running after was a
+    first-chance exception something else handled, not a crash. Returns True if enabled; never
+    raises."""
+    global _native_crash_log_file
+    import faulthandler
+
+    try:
+        crash_file = open(crash_log_path, "a", encoding="utf-8")
+        crash_file.write(
+            f"\n--- session started {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()}) ---\n"
+        )
+        crash_file.flush()
+        faulthandler.enable(file=crash_file, all_threads=True)
+    except Exception as exc:
+        logging.warning("Could not enable the native crash log at %s: %s", crash_log_path, exc)
+        return False
+    # faulthandler only holds the file descriptor, not the file object -- this reference is what
+    # keeps it from being closed out from under it.
+    _native_crash_log_file = crash_file
+    return True
+
+
 def main():
     config = load_config()
 
     handlers = []
+    log_path = None
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler())
     if config.get("log_file"):
@@ -11626,6 +11746,8 @@ def main():
     # and its client logs the WebSocket password in plain text at INFO on every connection.
     logging.getLogger("obsws_python.reqs").setLevel(logging.CRITICAL)
     logging.getLogger("obsws_python.baseclient").setLevel(logging.WARNING)
+    if log_path:
+        enable_native_crash_log(native_crash_log_path(log_path))
     cleanup_orphaned_pyinstaller_temp_dirs()
 
     status = {"text": "Starting...", "recording": False}

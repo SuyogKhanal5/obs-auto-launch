@@ -106,5 +106,73 @@ class CreateVlcInstanceWithLoggingTests(unittest.TestCase):
             a.create_vlc_instance_with_logging(fake_vlc)  # must not raise
 
 
+class ReleaseVlcPlayerTests(unittest.TestCase):
+    def make_pair(self):
+        calls = []
+        instance = MagicMock()
+        player = MagicMock()
+        instance.log_unset.side_effect = lambda: calls.append("log_unset")
+        instance.release.side_effect = lambda: calls.append("instance.release")
+        player.stop.side_effect = lambda: calls.append("player.stop")
+        player.release.side_effect = lambda: calls.append("player.release")
+        return instance, player, calls
+
+    def test_detaches_log_callback_then_releases_player_before_instance(self):
+        # The real crash: player.release() was never called, so instance.release() alone left the
+        # native instance (and its soon-to-be-freed log callback) alive.
+        instance, player, calls = self.make_pair()
+        a.release_vlc_player(instance, player)
+        self.assertEqual(calls, ["log_unset", "player.stop", "player.release", "instance.release"])
+
+    def test_later_steps_still_run_when_one_fails(self):
+        instance, player, calls = self.make_pair()
+        player.stop.side_effect = RuntimeError("boom")
+        with self.assertLogs(level="ERROR"):
+            a.release_vlc_player(instance, player)  # must not raise
+        self.assertEqual(calls, ["log_unset", "player.release", "instance.release"])
+
+
+class ReleasedVlcObjectTests(unittest.TestCase):
+    def test_any_use_raises_a_python_error_instead_of_touching_native_memory(self):
+        stub = a.ReleasedVlcObject("player")
+        with self.assertRaisesRegex(RuntimeError, "player was already released.*get_time"):
+            stub.get_time()
+
+    def test_getattr_with_default_still_raises(self):
+        # open_media_worker's getattr(player, "oar_audio_only", False) must not silently treat a
+        # released player as a live one -- it relies on this raising to abandon the load.
+        with self.assertRaises(RuntimeError):
+            getattr(a.ReleasedVlcObject("player"), "oar_audio_only", False)
+
+
+class NativeCrashLogTests(unittest.TestCase):
+    def test_crash_log_path_sits_next_to_the_log(self):
+        self.assertEqual(
+            a.native_crash_log_path(os.path.join("C:\\", "app", "autostart_script.log")),
+            os.path.join("C:\\", "app", "autostart_script_crash.log"),
+        )
+
+    def test_crash_log_path_without_extension(self):
+        self.assertEqual(a.native_crash_log_path("applog"), "applog_crash.log")
+
+    def test_enable_writes_session_header_and_enables_faulthandler(self):
+        import faulthandler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "x_crash.log")
+            with patch.object(faulthandler, "enable") as enable:
+                self.assertTrue(a.enable_native_crash_log(path))
+            enable.assert_called_once()
+            self.assertIs(enable.call_args.kwargs["file"], a._native_crash_log_file)
+            a._native_crash_log_file.close()
+            a._native_crash_log_file = None
+            with open(path, encoding="utf-8") as f:
+                self.assertIn("--- session started", f.read())
+
+    def test_unwritable_path_logs_and_returns_false(self):
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(a.enable_native_crash_log(os.path.join("Z:\\no", "such", "dir", "c.log")))
+
+
 if __name__ == "__main__":
     unittest.main()
