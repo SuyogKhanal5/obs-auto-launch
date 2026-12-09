@@ -4685,6 +4685,15 @@ def generate_waveform_image(ffmpeg_path, input_path, start_seconds, end_seconds,
     return True
 
 
+# How close build_trim_command's precise mode gets via a coarse input-side seek before falling
+# back to a short, exact output-side residual -- see that function's own docstring for why this
+# needs to be small and bounded rather than 0 (the old behavior) or the full distance into the
+# file. Confirmed live at 60s; comfortably above any realistic keyframe interval (x264's own
+# default keyint is a few seconds at most common frame rates) while nowhere near the scale (tens
+# of minutes) that triggered the bug this exists to avoid.
+PRECISE_TRIM_COARSE_SEEK_MARGIN_SECONDS = 60
+
+
 def build_trim_command(
     ffmpeg_path, input_path, start_seconds, end_seconds, output_path, precise=False, crf=None,
     scale_height=None, audio_shift_ms_by_track=None, audio_stream_count=None,
@@ -4702,9 +4711,19 @@ def build_trim_command(
     source") -- a stream copy can't change quality or resolution at all, so requesting either
     forces a re-encode.
 
-    Precise mode: -ss after -i decodes from the start of the file up to the cut point instead
-    (slower), paired with a re-encode, since a non-keyframe-aligned start can't be stream-copied
-    at all -- this is what actually buys frame accuracy, not just a different flag position.
+    Precise mode: paired with a re-encode, since a non-keyframe-aligned start can't be
+    stream-copied at all. Uses a two-stage seek -- a coarse -ss BEFORE -i (the demuxer's own fast
+    keyframe seek, landing PRECISE_TRIM_COARSE_SEEK_MARGIN_SECONDS or less before the real cut
+    point) followed by a short residual -ss AFTER -i for the exact remainder -- rather than one
+    single -ss entirely after -i. Confirmed live this isn't just a speed optimization: cutting far
+    into a long recording with a single post-"-i" -ss (decoding the ENTIRE file from its true
+    start before reaching the cut point) made ffmpeg's filtergraph silently starve every audio
+    output but the first of any frames at all once Track Routing/mono/sync-shift is in play
+    (multiple audio outputs sharing one -filter_complex) -- sometimes just dropping those tracks
+    from the export, sometimes ("No filtered frames for output stream" followed by "Could not
+    open encoder before EOF") failing the whole export outright. Landing within a small, bounded
+    distance of the cut point before filtering starts avoids this entirely, and is dramatically
+    faster besides (a real ~1h+-in cut went from ~100s to ~8s in testing).
 
     crf: an explicit libx264 CRF (lower = higher quality), or None to leave quality unforced.
     scale_height: an explicit output height in pixels (e.g. 720 for "720p"), applied via
@@ -4766,7 +4785,12 @@ def build_trim_command(
     encode_args += ["-c:v", "libx264", "-crf", str(effective_crf)] if plain_reencode else ["-c:v", "copy"]
     encode_args += ["-c:a", "aac", *faststart_args]
     if precise:
-        return [ffmpeg_path, "-y", "-i", input_path, "-ss", start_str, "-t", duration_str] + encode_args + [output_path]
+        coarse_seconds = max(0.0, start_seconds - PRECISE_TRIM_COARSE_SEEK_MARGIN_SECONDS)
+        residual_str = format_timestamp(start_seconds - coarse_seconds)
+        return [
+            ffmpeg_path, "-y", "-ss", format_timestamp(coarse_seconds), "-i", input_path,
+            "-ss", residual_str, "-t", duration_str,
+        ] + encode_args + [output_path]
     return [ffmpeg_path, "-y", "-ss", start_str, "-i", input_path, "-t", duration_str] + encode_args + [output_path]
 
 

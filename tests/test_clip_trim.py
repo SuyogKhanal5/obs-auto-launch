@@ -666,8 +666,12 @@ class BuildTrimCommandTests(unittest.TestCase):
     def test_precise_mode_seeks_after_input_and_reencodes(self):
         cmd = a.build_trim_command("ffmpeg", "in.mkv", 5, 10, "out.mkv", precise=True)
         i_index = cmd.index("-i")
-        ss_index = cmd.index("-ss")
-        self.assertGreater(ss_index, i_index)  # -ss (output seek) comes after -i
+        # Two-stage seek: a coarse -ss before -i, then a residual -ss after it -- see
+        # build_trim_command's own docstring for why a single -ss entirely after -i (the old
+        # behavior) isn't used anymore.
+        self.assertLess(cmd.index("-ss"), i_index)
+        ss_index = cmd.index("-ss", i_index)
+        self.assertGreater(ss_index, i_index)
         self.assertIn("-c:v", cmd)
         self.assertIn("libx264", cmd)
 
@@ -733,7 +737,7 @@ class BuildTrimCommandTests(unittest.TestCase):
     def test_explicit_crf_with_precise_seeks_after_input(self):
         cmd = a.build_trim_command("ffmpeg", "in.mkv", 5, 10, "out.mkv", precise=True, crf=28)
         i_index = cmd.index("-i")
-        ss_index = cmd.index("-ss")
+        ss_index = cmd.index("-ss", i_index)
         self.assertGreater(ss_index, i_index)
         self.assertEqual(cmd[cmd.index("-crf") + 1], "28")
 
@@ -762,9 +766,36 @@ class BuildTrimCommandTests(unittest.TestCase):
     def test_scale_height_with_precise_seeks_after_input(self):
         cmd = a.build_trim_command("ffmpeg", "in.mkv", 5, 10, "out.mkv", precise=True, scale_height=480)
         i_index = cmd.index("-i")
-        ss_index = cmd.index("-ss")
+        ss_index = cmd.index("-ss", i_index)
         self.assertGreater(ss_index, i_index)
         self.assertEqual(cmd[cmd.index("-vf") + 1], "scale=-2:480")
+
+    def test_precise_mode_coarse_seek_lands_margin_before_cut_point(self):
+        # Deep into a long recording, the coarse (pre -i) seek should land exactly
+        # PRECISE_TRIM_COARSE_SEEK_MARGIN_SECONDS before the real cut point, with a residual
+        # (post -i) seek covering just the remainder -- see build_trim_command's own docstring
+        # for why a single -ss straight to the cut point (fully after -i) isn't used anymore.
+        margin = a.PRECISE_TRIM_COARSE_SEEK_MARGIN_SECONDS
+        start_seconds = margin + 100
+        cmd = a.build_trim_command("ffmpeg", "in.mkv", start_seconds, start_seconds + 10, "out.mkv", precise=True)
+        i_index = cmd.index("-i")
+        coarse_index = cmd.index("-ss")
+        residual_index = cmd.index("-ss", i_index)
+        self.assertLess(coarse_index, i_index)
+        self.assertGreater(residual_index, i_index)
+        self.assertEqual(cmd[coarse_index + 1], a.format_timestamp(start_seconds - margin))
+        self.assertEqual(cmd[residual_index + 1], a.format_timestamp(margin))
+
+    def test_precise_mode_coarse_seek_clamps_to_zero_near_start_of_file(self):
+        # A cut point closer to the start of the file than the margin would otherwise make the
+        # coarse seek negative -- it should clamp to 0 instead, with the residual seek covering
+        # the whole distance to the cut point (exactly the old single-seek behavior in this case).
+        cmd = a.build_trim_command("ffmpeg", "in.mkv", 5, 10, "out.mkv", precise=True)
+        i_index = cmd.index("-i")
+        coarse_index = cmd.index("-ss")
+        residual_index = cmd.index("-ss", i_index)
+        self.assertEqual(cmd[coarse_index + 1], a.format_timestamp(0))
+        self.assertEqual(cmd[residual_index + 1], a.format_timestamp(5))
 
     def test_no_scale_height_omits_vf_flag(self):
         cmd = a.build_trim_command("ffmpeg", "in.mkv", 5, 10, "out.mkv", precise=True)
